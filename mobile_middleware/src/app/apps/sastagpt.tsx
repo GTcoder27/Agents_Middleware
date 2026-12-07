@@ -5,7 +5,6 @@ import {
   ActivityIndicator,
   FlatList,
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   StyleSheet,
@@ -14,36 +13,31 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { ModelPickerModal } from '@/components/model-picker-modal';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
-import { BottomTabInset, MaxContentWidth, Spacing } from '@/constants/theme';
+import { MaxContentWidth, Spacing } from '@/constants/theme';
 import { useSettings } from '@/context/settings-context';
 import { useTheme } from '@/hooks/use-theme';
-import {
-  ChatMessage,
-  formatModelSize,
-  OllamaChatMessage,
-  sendOllamaChat,
-} from '@/services/ollama';
+
+interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  modelLabel?: string;
+  error?: string;
+}
 
 const STARTER_PROMPTS = [
-  'Explain how local LLMs work in 3 sentences.',
-  'Write a clean Python function to check palindromes.',
-  'Give me 3 quick tips for better focus.',
+  'Explain quantum computing in simple terms',
+  'Write a clean TypeScript debounce function',
+  'Give me 5 creative weekend project ideas',
 ];
 
-export default function HomeChatScreen() {
+export default function SastaGPTScreen() {
   const theme = useTheme();
   const safeAreaInsets = useSafeAreaInsets();
-  const {
-    endpoint,
-    selectedModel,
-    models,
-    isLoadingModels,
-    connectionStatus,
-    selectModel,
-    refreshModels,
-  } = useSettings();
+  const { availableModels, selectedProvider, selectedModel, executeLLMRequest } = useSettings();
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [inputText, setInputText] = useState('');
@@ -53,6 +47,11 @@ export default function HomeChatScreen() {
   const flatListRef = useRef<FlatList<ChatMessage>>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
 
+  const activeModelObj = availableModels.find(
+    (m) => m.provider === selectedProvider && m.model === selectedModel
+  );
+  const hasProvider = availableModels.length > 0 && Boolean(selectedProvider && selectedModel);
+
   const scrollToBottom = () => {
     setTimeout(() => {
       flatListRef.current?.scrollToEnd({ animated: true });
@@ -61,15 +60,10 @@ export default function HomeChatScreen() {
 
   const handleSend = async (overridePrompt?: string) => {
     const prompt = (overridePrompt ?? inputText).trim();
-    if (!prompt || isSending) {
-      return;
-    }
-    if (!endpoint) {
+    if (!prompt || isSending) return;
+
+    if (!hasProvider) {
       router.push('/settings');
-      return;
-    }
-    if (!selectedModel) {
-      setIsModelModalOpen(true);
       return;
     }
 
@@ -77,7 +71,6 @@ export default function HomeChatScreen() {
       id: `user-${Date.now()}`,
       role: 'user',
       content: prompt,
-      createdAt: Date.now(),
     };
 
     const nextMessages = [...messages, userMsg];
@@ -91,35 +84,33 @@ export default function HomeChatScreen() {
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    const historyPayload: OllamaChatMessage[] = nextMessages
+    const historyPayload = nextMessages
       .filter((m) => !m.error)
       .map((m) => ({ role: m.role, content: m.content }));
 
     try {
-      const result = await sendOllamaChat(
-        endpoint,
-        selectedModel,
-        historyPayload,
-        controller.signal
-      );
+      const response = await executeLLMRequest({
+        messages: historyPayload,
+        signal: controller.signal,
+      });
 
       const assistantMsg: ChatMessage = {
         id: `assistant-${Date.now()}`,
         role: 'assistant',
-        content: result.content,
-        model: selectedModel,
-        createdAt: Date.now(),
+        content: response.content,
+        modelLabel: activeModelObj
+          ? `${activeModelObj.providerLabel} · ${activeModelObj.label}`
+          : response.model,
       };
       setMessages((prev) => [...prev, assistantMsg]);
     } catch (error) {
       const errMessage =
-        error instanceof Error ? error.message : 'Failed to get response from Ollama.';
+        error instanceof Error ? error.message : 'Failed to get response from LLM.';
       const errorMsg: ChatMessage = {
         id: `error-${Date.now()}`,
         role: 'assistant',
         content: errMessage,
-        model: selectedModel,
-        createdAt: Date.now(),
+        modelLabel: activeModelObj?.label ?? selectedModel,
         error: errMessage,
       };
       setMessages((prev) => [...prev, errorMsg]);
@@ -141,18 +132,8 @@ export default function HomeChatScreen() {
     setMessages([]);
   };
 
-  const statusColor =
-    connectionStatus === 'connected'
-      ? '#22c55e'
-      : connectionStatus === 'error'
-        ? '#ef4444'
-        : connectionStatus === 'checking'
-          ? '#eab308'
-          : theme.textSecondary;
-
-  const topPadding = Platform.OS === 'web' ? Spacing.six : safeAreaInsets.top + Spacing.two;
-  const bottomInset =
-    Platform.OS === 'web' ? Spacing.three : safeAreaInsets.bottom + BottomTabInset + Spacing.one;
+  const topPadding = Platform.OS === 'web' ? Spacing.four : safeAreaInsets.top + Spacing.two;
+  const bottomInset = Platform.OS === 'web' ? Spacing.three : safeAreaInsets.bottom + Spacing.two;
 
   const renderMessage = ({ item }: { item: ChatMessage }) => {
     const isUser = item.role === 'user';
@@ -183,9 +164,9 @@ export default function HomeChatScreen() {
             ]}>
             {item.content}
           </ThemedText>
-          {!isUser && item.model && (
+          {!isUser && item.modelLabel && (
             <ThemedText type="code" themeColor="textSecondary" style={styles.modelTag}>
-              {item.model}
+              {item.modelLabel}
             </ThemedText>
           )}
         </View>
@@ -197,14 +178,22 @@ export default function HomeChatScreen() {
     <ThemedView style={styles.screen}>
       <KeyboardAvoidingView
         style={styles.flex}
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-        keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : 0}>
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
         <View style={[styles.container, { paddingTop: topPadding, paddingBottom: bottomInset }]}>
           {/* Header */}
           <View style={[styles.header, { borderBottomColor: theme.backgroundElement }]}>
             <View style={styles.headerLeft}>
-              <View style={[styles.statusDot, { backgroundColor: statusColor }]} />
-              <ThemedText type="smallBold">Ollama Chat</ThemedText>
+              <Pressable
+                onPress={() => router.back()}
+                hitSlop={8}
+                style={({ pressed }) => [styles.backBtn, pressed && styles.pressed]}>
+                <SymbolView
+                  name={{ ios: 'chevron.left', android: 'arrow_back', web: 'arrow_back' }}
+                  tintColor={theme.text}
+                  size={20}
+                />
+              </Pressable>
+              <ThemedText type="smallBold">SastaGPT</ThemedText>
             </View>
 
             <View style={styles.headerActions}>
@@ -219,7 +208,9 @@ export default function HomeChatScreen() {
                   pressed && styles.pressed,
                 ]}>
                 <ThemedText type="small" numberOfLines={1} style={styles.modelPillText}>
-                  {selectedModel || 'Select Model'}
+                  {activeModelObj
+                    ? `${activeModelObj.providerLabel}: ${activeModelObj.label}`
+                    : 'Select LLM'}
                 </ThemedText>
                 <SymbolView
                   name={{ ios: 'chevron.down', android: 'keyboard_arrow_down', web: 'expand_more' }}
@@ -244,26 +235,26 @@ export default function HomeChatScreen() {
           </View>
 
           {/* Chat Area */}
-          {!endpoint ? (
+          {!hasProvider ? (
             <View style={styles.emptyState}>
               <ThemedView type="backgroundElement" style={styles.emptyCard}>
                 <SymbolView
-                  name={{ ios: 'server.rack', android: 'dns', web: 'dns' }}
+                  name={{ ios: 'bolt.horizontal.fill', android: 'hub', web: 'hub' }}
                   tintColor="#3c87f7"
                   size={36}
                 />
                 <ThemedText type="smallBold" style={styles.emptyTitle}>
-                  Connect Your Laptop
+                  No LLM Provider Configured
                 </ThemedText>
                 <ThemedText type="small" themeColor="textSecondary" style={styles.emptySubtitle}>
-                  Save your ngrok endpoint in the Settings tab to start chatting with your local
-                  Ollama models.
+                  Configure Laptop Ollama or a cloud API key (OpenAI, Gemini, Claude, Grok) in
+                  Middleware Settings.
                 </ThemedText>
                 <Pressable
                   onPress={() => router.push('/settings')}
                   style={({ pressed }) => [styles.setupButton, pressed && styles.pressed]}>
                   <ThemedText type="smallBold" style={styles.setupButtonText}>
-                    Go to Settings
+                    Open Settings
                   </ThemedText>
                 </Pressable>
               </ThemedView>
@@ -272,12 +263,10 @@ export default function HomeChatScreen() {
             <View style={styles.emptyState}>
               <View style={styles.welcomeBox}>
                 <ThemedText type="subtitle" style={styles.welcomeTitle}>
-                  Ask Ollama
+                  SastaGPT
                 </ThemedText>
                 <ThemedText type="small" themeColor="textSecondary" style={styles.emptySubtitle}>
-                  {selectedModel
-                    ? `Using ${selectedModel} on your laptop`
-                    : 'Choose a model above to start chatting'}
+                  Powered by Middleware · {activeModelObj?.providerLabel} ({activeModelObj?.label})
                 </ThemedText>
 
                 <View style={styles.promptList}>
@@ -320,7 +309,7 @@ export default function HomeChatScreen() {
                       ]}>
                       <ActivityIndicator size="small" color="#3c87f7" />
                       <ThemedText type="small" themeColor="textSecondary">
-                        Thinking on laptop...
+                        Thinking via {activeModelObj?.providerLabel ?? 'Middleware'}...
                       </ThemedText>
                     </View>
                   </View>
@@ -342,11 +331,11 @@ export default function HomeChatScreen() {
               style={[styles.textInput, { color: theme.text }]}
               value={inputText}
               onChangeText={setInputText}
-              placeholder={endpoint ? 'Ask a question...' : 'Configure endpoint in Settings first'}
+              placeholder={hasProvider ? 'Ask anything...' : 'Configure an LLM in Settings first'}
               placeholderTextColor={theme.textSecondary}
               multiline
               maxLength={4000}
-              editable={Boolean(endpoint)}
+              editable={hasProvider}
             />
             {isSending ? (
               <Pressable
@@ -361,10 +350,10 @@ export default function HomeChatScreen() {
             ) : (
               <Pressable
                 onPress={() => handleSend()}
-                disabled={!inputText.trim() || !endpoint}
+                disabled={!inputText.trim() || !hasProvider}
                 style={({ pressed }) => [
                   styles.sendButton,
-                  (!inputText.trim() || !endpoint) && styles.disabled,
+                  (!inputText.trim() || !hasProvider) && styles.disabled,
                   pressed && styles.pressed,
                 ]}>
                 <SymbolView
@@ -378,125 +367,7 @@ export default function HomeChatScreen() {
         </View>
       </KeyboardAvoidingView>
 
-      {/* Model Selection Modal */}
-      <Modal
-        visible={isModelModalOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setIsModelModalOpen(false)}>
-        <View style={styles.modalBackdrop}>
-          <Pressable style={styles.modalOverlayDismiss} onPress={() => setIsModelModalOpen(false)} />
-          <ThemedView
-            style={[
-              styles.modalSheet,
-              {
-                paddingBottom: safeAreaInsets.bottom + Spacing.three,
-                borderColor: theme.backgroundSelected,
-              },
-            ]}>
-            <View style={styles.modalHeader}>
-              <ThemedText type="smallBold">Choose LLM Model</ThemedText>
-              <View style={styles.modalHeaderActions}>
-                {endpoint ? (
-                  <Pressable
-                    onPress={() => refreshModels()}
-                    disabled={isLoadingModels}
-                    style={({ pressed }) => [pressed && styles.pressed]}>
-                    <ThemedText type="linkPrimary">
-                      {isLoadingModels ? 'Loading...' : 'Refresh'}
-                    </ThemedText>
-                  </Pressable>
-                ) : null}
-                <Pressable
-                  onPress={() => setIsModelModalOpen(false)}
-                  hitSlop={8}
-                  style={({ pressed }) => [pressed && styles.pressed]}>
-                  <SymbolView
-                    name={{ ios: 'xmark.circle.fill', android: 'close', web: 'close' }}
-                    tintColor={theme.textSecondary}
-                    size={22}
-                  />
-                </Pressable>
-              </View>
-            </View>
-
-            {models.length === 0 ? (
-              <View style={styles.modalEmpty}>
-                <ThemedText type="small" themeColor="textSecondary" style={styles.emptySubtitle}>
-                  {endpoint
-                    ? 'No models found. Make sure Ollama is running and has models pulled.'
-                    : 'No ngrok endpoint configured yet.'}
-                </ThemedText>
-                <Pressable
-                  onPress={() => {
-                    setIsModelModalOpen(false);
-                    router.push('/settings');
-                  }}
-                  style={({ pressed }) => [styles.setupButton, pressed && styles.pressed]}>
-                  <ThemedText type="smallBold" style={styles.setupButtonText}>
-                    Open Settings
-                  </ThemedText>
-                </Pressable>
-              </View>
-            ) : (
-              <FlatList
-                data={models}
-                keyExtractor={(item) => item.name}
-                style={styles.modalList}
-                contentContainerStyle={styles.modalListContent}
-                renderItem={({ item }) => {
-                  const isSelected = item.name === selectedModel;
-                  const meta = [
-                    item.details?.parameter_size,
-                    item.details?.quantization_level,
-                    formatModelSize(item.size),
-                  ]
-                    .filter(Boolean)
-                    .join(' · ');
-
-                  return (
-                    <Pressable
-                      onPress={() => {
-                        selectModel(item.name);
-                        setIsModelModalOpen(false);
-                      }}
-                      style={({ pressed }) => [
-                        styles.modalModelRow,
-                        {
-                          backgroundColor: isSelected
-                            ? theme.backgroundSelected
-                            : theme.backgroundElement,
-                          borderColor: isSelected ? '#3c87f7' : 'transparent',
-                        },
-                        pressed && styles.pressed,
-                      ]}>
-                      <View style={styles.modalModelInfo}>
-                        <ThemedText type="smallBold">{item.name}</ThemedText>
-                        {meta ? (
-                          <ThemedText type="code" themeColor="textSecondary">
-                            {meta}
-                          </ThemedText>
-                        ) : null}
-                      </View>
-                      {isSelected && (
-                        <SymbolView
-                          name={{
-                            ios: 'checkmark.circle.fill',
-                            android: 'check_circle',
-                            web: 'check_circle',
-                          }}
-                          tintColor="#3c87f7"
-                          size={20}
-                        />
-                      )}
-                    </Pressable>
-                  );
-                }}
-              />
-            )}
-          </ThemedView>
-        </View>
-      </Modal>
+      <ModelPickerModal visible={isModelModalOpen} onClose={() => setIsModelModalOpen(false)} />
     </ThemedView>
   );
 }
@@ -528,12 +399,11 @@ const styles = StyleSheet.create({
   headerLeft: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: Spacing.two,
+    gap: Spacing.one + 2,
   },
-  statusDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
+  backBtn: {
+    padding: Spacing.one,
+    marginLeft: -Spacing.one,
   },
   headerActions: {
     flexDirection: 'row',
@@ -549,7 +419,7 @@ const styles = StyleSheet.create({
     paddingVertical: Spacing.one + 2,
     borderRadius: 999,
     borderWidth: 1,
-    maxWidth: 200,
+    maxWidth: 210,
   },
   modelPillText: {
     flexShrink: 1,
@@ -692,57 +562,5 @@ const styles = StyleSheet.create({
   },
   disabled: {
     opacity: 0.4,
-  },
-  modalBackdrop: {
-    flex: 1,
-    justifyContent: 'flex-end',
-    backgroundColor: 'rgba(0,0,0,0.45)',
-  },
-  modalOverlayDismiss: {
-    flex: 1,
-  },
-  modalSheet: {
-    borderTopLeftRadius: Spacing.three + 4,
-    borderTopRightRadius: Spacing.three + 4,
-    borderTopWidth: 1,
-    paddingTop: Spacing.three,
-    paddingHorizontal: Spacing.three,
-    maxHeight: '70%',
-  },
-  modalHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: Spacing.three,
-  },
-  modalHeaderActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.three,
-  },
-  modalEmpty: {
-    paddingVertical: Spacing.four,
-    alignItems: 'center',
-    gap: Spacing.two,
-  },
-  modalList: {
-    flexGrow: 0,
-  },
-  modalListContent: {
-    gap: Spacing.two,
-    paddingBottom: Spacing.two,
-  },
-  modalModelRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    padding: Spacing.three,
-    borderRadius: Spacing.two + 2,
-    borderWidth: 1,
-  },
-  modalModelInfo: {
-    flex: 1,
-    gap: 2,
-    paddingRight: Spacing.two,
   },
 });

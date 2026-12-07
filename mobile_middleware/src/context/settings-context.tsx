@@ -1,12 +1,42 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import * as SecureStore from 'expo-secure-store';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { Platform } from 'react-native';
 
-import { fetchOllamaModels, normalizeEndpoint, OllamaModel } from '@/services/ollama';
+import {
+  AvailableModel,
+  CLOUD_PROVIDER_MAP,
+  CLOUD_PROVIDERS,
+  CloudProviderId,
+  PROVIDER_LABELS,
+  ProviderId,
+} from '@/constants/providers';
+import {
+  fetchOllamaModels,
+  formatModelSize,
+  LLMGatewayResponse,
+  LLMMessage,
+  LLMToolDefinition,
+  LLMToolExecutor,
+  normalizeEndpoint,
+  OllamaModel,
+  sendLLMGatewayRequest,
+} from '@/services/llm-gateway';
 
-const ENDPOINT_STORAGE_KEY = '@ollama_ngrok_endpoint';
-const MODEL_STORAGE_KEY = '@ollama_selected_model';
+const ENDPOINT_STORAGE_KEY = '@middleware_ollama_endpoint';
+const SELECTION_STORAGE_KEY = '@middleware_selected_llm';
+const API_KEY_STORAGE_PREFIX = 'middleware_apikey_';
 
 export type ConnectionStatus = 'idle' | 'checking' | 'connected' | 'error';
+
+export type ApiKeysMap = Record<CloudProviderId, string>;
+
+const EMPTY_API_KEYS: ApiKeysMap = {
+  gemini: '',
+  openai: '',
+  claude: '',
+  grok: '',
+};
 
 export interface SaveEndpointResult {
   ok: boolean;
@@ -14,49 +44,155 @@ export interface SaveEndpointResult {
   error?: string;
 }
 
+export interface ExecuteLLMParams {
+  messages: LLMMessage[];
+  systemPrompt?: string;
+  tools?: LLMToolDefinition[];
+  onToolCall?: LLMToolExecutor;
+  temperature?: number;
+  maxToolSteps?: number;
+  signal?: AbortSignal;
+  providerOverride?: ProviderId;
+  modelOverride?: string;
+}
+
+async function readSecret(key: string): Promise<string | null> {
+  if (Platform.OS === 'web') {
+    try {
+      return typeof window !== 'undefined' ? window.localStorage.getItem(key) : null;
+    } catch {
+      return null;
+    }
+  }
+  return SecureStore.getItemAsync(key);
+}
+
+async function writeSecret(key: string, value: string): Promise<void> {
+  if (Platform.OS === 'web') {
+    try {
+      if (typeof window !== 'undefined') {
+        if (value) {
+          window.localStorage.setItem(key, value);
+        } else {
+          window.localStorage.removeItem(key);
+        }
+      }
+    } catch {
+      // Ignore web storage failures
+    }
+    return;
+  }
+
+  if (value) {
+    await SecureStore.setItemAsync(key, value);
+  } else {
+    await SecureStore.deleteItemAsync(key);
+  }
+}
+
 interface SettingsContextValue {
   endpoint: string;
+  ollamaModels: OllamaModel[];
+  apiKeys: ApiKeysMap;
+  availableModels: AvailableModel[];
+  configuredCloudProviders: CloudProviderId[];
+  selectedProvider: ProviderId | null;
   selectedModel: string;
-  models: OllamaModel[];
   isLoadingModels: boolean;
   isHydrated: boolean;
   connectionStatus: ConnectionStatus;
   connectionError: string | null;
   saveEndpoint: (rawEndpoint: string) => Promise<SaveEndpointResult>;
   clearEndpoint: () => Promise<void>;
-  selectModel: (modelName: string) => Promise<void>;
   refreshModels: (overrideEndpoint?: string) => Promise<SaveEndpointResult>;
+  saveApiKeys: (nextKeys: ApiKeysMap) => Promise<void>;
+  clearApiKey: (provider: CloudProviderId) => Promise<void>;
+  selectProviderAndModel: (provider: ProviderId, model: string) => Promise<void>;
+  executeLLMRequest: (params: ExecuteLLMParams) => Promise<LLMGatewayResponse>;
 }
 
 const SettingsContext = createContext<SettingsContextValue | null>(null);
 
 export function SettingsProvider({ children }: { children: React.ReactNode }) {
   const [endpoint, setEndpoint] = useState('');
+  const [ollamaModels, setOllamaModels] = useState<OllamaModel[]>([]);
+  const [apiKeys, setApiKeys] = useState<ApiKeysMap>(EMPTY_API_KEYS);
+  const [selectedProvider, setSelectedProvider] = useState<ProviderId | null>(null);
   const [selectedModel, setSelectedModel] = useState('');
-  const [models, setModels] = useState<OllamaModel[]>([]);
   const [isLoadingModels, setIsLoadingModels] = useState(false);
   const [isHydrated, setIsHydrated] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('idle');
   const [connectionError, setConnectionError] = useState<string | null>(null);
 
-  const selectModel = useCallback(async (modelName: string) => {
-    setSelectedModel(modelName);
+  const configuredCloudProviders = useMemo(
+    () => CLOUD_PROVIDERS.filter((p) => apiKeys[p.id].trim().length > 0).map((p) => p.id),
+    [apiKeys]
+  );
+
+  const availableModels = useMemo<AvailableModel[]>(() => {
+    const list: AvailableModel[] = [];
+
+    for (const m of ollamaModels) {
+      const meta = [
+        m.details?.parameter_size,
+        m.details?.quantization_level,
+        formatModelSize(m.size),
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      list.push({
+        provider: 'ollama',
+        providerLabel: PROVIDER_LABELS.ollama,
+        model: m.name,
+        label: m.name,
+        meta: meta || undefined,
+      });
+    }
+
+    for (const providerId of configuredCloudProviders) {
+      const config = CLOUD_PROVIDER_MAP[providerId];
+      for (const m of config.models) {
+        list.push({
+          provider: providerId,
+          providerLabel: config.name,
+          model: m.id,
+          label: m.label,
+        });
+      }
+    }
+
+    return list;
+  }, [ollamaModels, configuredCloudProviders]);
+
+  const persistSelection = useCallback(async (provider: ProviderId | null, model: string) => {
     try {
-      if (modelName) {
-        await AsyncStorage.setItem(MODEL_STORAGE_KEY, modelName);
+      if (provider && model) {
+        await AsyncStorage.setItem(
+          SELECTION_STORAGE_KEY,
+          JSON.stringify({ provider, model })
+        );
       } else {
-        await AsyncStorage.removeItem(MODEL_STORAGE_KEY);
+        await AsyncStorage.removeItem(SELECTION_STORAGE_KEY);
       }
     } catch {
-      // Ignore storage write failures; state is still updated in memory.
+      // Ignore storage failures
     }
   }, []);
+
+  const selectProviderAndModel = useCallback(
+    async (provider: ProviderId, model: string) => {
+      setSelectedProvider(provider);
+      setSelectedModel(model);
+      await persistSelection(provider, model);
+    },
+    [persistSelection]
+  );
 
   const refreshModels = useCallback(
     async (overrideEndpoint?: string): Promise<SaveEndpointResult> => {
       const target = normalizeEndpoint(overrideEndpoint ?? endpoint);
       if (!target) {
-        setModels([]);
+        setOllamaModels([]);
         setConnectionStatus('idle');
         setConnectionError(null);
         return { ok: false, models: [], error: 'No endpoint configured.' };
@@ -68,20 +204,8 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
 
       try {
         const fetched = await fetchOllamaModels(target);
-        setModels(fetched);
+        setOllamaModels(fetched);
         setConnectionStatus('connected');
-
-        if (fetched.length > 0) {
-          setSelectedModel((prev) => {
-            const exists = prev && fetched.some((m) => m.name === prev);
-            const next = exists ? prev : fetched[0].name;
-            if (next !== prev) {
-              AsyncStorage.setItem(MODEL_STORAGE_KEY, next).catch(() => {});
-            }
-            return next;
-          });
-        }
-
         return { ok: true, models: fetched };
       } catch (error) {
         const message =
@@ -96,22 +220,45 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     [endpoint]
   );
 
+  // Hydrate persisted endpoint, API keys, and active selection on mount
   useEffect(() => {
     let mounted = true;
     (async () => {
       try {
-        const [storedEndpoint, storedModel] = await Promise.all([
+        const [storedEndpoint, storedSelectionRaw, ...keyEntries] = await Promise.all([
           AsyncStorage.getItem(ENDPOINT_STORAGE_KEY),
-          AsyncStorage.getItem(MODEL_STORAGE_KEY),
+          AsyncStorage.getItem(SELECTION_STORAGE_KEY),
+          ...CLOUD_PROVIDERS.map(async (p) => {
+            const val = await readSecret(`${API_KEY_STORAGE_PREFIX}${p.id}`);
+            return [p.id, val ?? ''] as const;
+          }),
         ]);
-        if (!mounted) {
-          return;
+
+        if (!mounted) return;
+
+        const loadedKeys = keyEntries.reduce((acc, [id, val]) => {
+          acc[id] = val;
+          return acc;
+        }, {} as ApiKeysMap);
+        setApiKeys(loadedKeys);
+
+        if (storedSelectionRaw) {
+          try {
+            const parsed = JSON.parse(storedSelectionRaw) as {
+              provider?: ProviderId;
+              model?: string;
+            };
+            if (parsed.provider && parsed.model) {
+              setSelectedProvider(parsed.provider);
+              setSelectedModel(parsed.model);
+            }
+          } catch {
+            // Ignore malformed saved selection
+          }
         }
+
         const normalized = normalizeEndpoint(storedEndpoint ?? '');
         setEndpoint(normalized);
-        if (storedModel) {
-          setSelectedModel(storedModel);
-        }
         setIsHydrated(true);
 
         if (normalized) {
@@ -123,12 +270,38 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
         }
       }
     })();
+
     return () => {
       mounted = false;
     };
-    // Run once on mount to hydrate persisted settings.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Keep selectedProvider / selectedModel valid as availableModels changes
+  useEffect(() => {
+    if (!isHydrated) return;
+    if (availableModels.length === 0) {
+      if (selectedProvider !== null || selectedModel !== '') {
+        setSelectedProvider(null);
+        setSelectedModel('');
+      }
+      return;
+    }
+
+    const stillValid =
+      selectedProvider &&
+      selectedModel &&
+      availableModels.some(
+        (m) => m.provider === selectedProvider && m.model === selectedModel
+      );
+
+    if (!stillValid) {
+      const first = availableModels[0];
+      setSelectedProvider(first.provider);
+      setSelectedModel(first.model);
+      void persistSelection(first.provider, first.model);
+    }
+  }, [availableModels, isHydrated, persistSelection, selectedModel, selectedProvider]);
 
   const saveEndpoint = useCallback(
     async (rawEndpoint: string): Promise<SaveEndpointResult> => {
@@ -142,11 +315,11 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
           await AsyncStorage.removeItem(ENDPOINT_STORAGE_KEY);
         }
       } catch {
-        // Ignore storage write failures.
+        // Ignore storage write failures
       }
 
       if (!normalized) {
-        setModels([]);
+        setOllamaModels([]);
         setConnectionStatus('idle');
         setConnectionError(null);
         return { ok: false, models: [], error: 'Endpoint cleared.' };
@@ -159,34 +332,90 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
 
   const clearEndpoint = useCallback(async () => {
     setEndpoint('');
-    setModels([]);
-    setSelectedModel('');
+    setOllamaModels([]);
     setConnectionStatus('idle');
     setConnectionError(null);
     try {
-      await Promise.all([
-        AsyncStorage.removeItem(ENDPOINT_STORAGE_KEY),
-        AsyncStorage.removeItem(MODEL_STORAGE_KEY),
-      ]);
+      await AsyncStorage.removeItem(ENDPOINT_STORAGE_KEY);
     } catch {
-      // Ignore storage failures.
+      // Ignore storage failures
     }
   }, []);
+
+  const saveApiKeys = useCallback(async (nextKeys: ApiKeysMap) => {
+    const normalized: ApiKeysMap = {
+      gemini: nextKeys.gemini.trim(),
+      openai: nextKeys.openai.trim(),
+      claude: nextKeys.claude.trim(),
+      grok: nextKeys.grok.trim(),
+    };
+    await Promise.all(
+      CLOUD_PROVIDERS.map((p) =>
+        writeSecret(`${API_KEY_STORAGE_PREFIX}${p.id}`, normalized[p.id])
+      )
+    );
+    setApiKeys(normalized);
+  }, []);
+
+  const clearApiKey = useCallback(
+    async (provider: CloudProviderId) => {
+      await writeSecret(`${API_KEY_STORAGE_PREFIX}${provider}`, '');
+      setApiKeys((prev) => ({ ...prev, [provider]: '' }));
+    },
+    []
+  );
+
+  const executeLLMRequest = useCallback(
+    async (params: ExecuteLLMParams): Promise<LLMGatewayResponse> => {
+      const provider = params.providerOverride ?? selectedProvider;
+      const model = params.modelOverride ?? selectedModel;
+
+      if (!provider || !model) {
+        throw new Error(
+          'No LLM provider configured. Add an Ollama endpoint or API key in Middleware Settings.'
+        );
+      }
+
+      return sendLLMGatewayRequest({
+        provider,
+        model,
+        messages: params.messages,
+        systemPrompt: params.systemPrompt,
+        tools: params.tools,
+        onToolCall: params.onToolCall,
+        temperature: params.temperature,
+        maxToolSteps: params.maxToolSteps,
+        signal: params.signal,
+        credentials: {
+          ollamaEndpoint: endpoint,
+          apiKey: provider === 'ollama' ? undefined : apiKeys[provider],
+        },
+      });
+    },
+    [apiKeys, endpoint, selectedModel, selectedProvider]
+  );
 
   return (
     <SettingsContext.Provider
       value={{
         endpoint,
+        ollamaModels,
+        apiKeys,
+        availableModels,
+        configuredCloudProviders,
+        selectedProvider,
         selectedModel,
-        models,
         isLoadingModels,
         isHydrated,
         connectionStatus,
         connectionError,
         saveEndpoint,
         clearEndpoint,
-        selectModel,
         refreshModels,
+        saveApiKeys,
+        clearApiKey,
+        selectProviderAndModel,
+        executeLLMRequest,
       }}>
       {children}
     </SettingsContext.Provider>

@@ -14,74 +14,111 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
+import { CLOUD_PROVIDERS, CloudProviderId } from '@/constants/providers';
 import { BottomTabInset, MaxContentWidth, Spacing } from '@/constants/theme';
-import { useSettings } from '@/context/settings-context';
+import { ApiKeysMap, useSettings } from '@/context/settings-context';
 import { useTheme } from '@/hooks/use-theme';
-import { formatModelSize } from '@/services/ollama';
 
 export default function SettingsScreen() {
   const theme = useTheme();
   const safeAreaInsets = useSafeAreaInsets();
   const {
     endpoint,
+    apiKeys,
+    availableModels,
+    selectedProvider,
     selectedModel,
-    models,
     isLoadingModels,
     connectionStatus,
     connectionError,
     saveEndpoint,
     clearEndpoint,
-    selectModel,
+    saveApiKeys,
+    clearApiKey,
+    selectProviderAndModel,
     refreshModels,
   } = useSettings();
 
   const [inputUrl, setInputUrl] = useState(endpoint);
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
-    null
-  );
+  const [draftKeys, setDraftKeys] = useState<ApiKeysMap>(apiKeys);
+  const [revealedKeys, setRevealedKeys] = useState<Record<CloudProviderId, boolean>>({
+    gemini: false,
+    openai: false,
+    claude: false,
+    grok: false,
+  });
+  const [ollamaFeedback, setOllamaFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [keysFeedback, setKeysFeedback] = useState<string | null>(null);
+  const [isSavingKeys, setIsSavingKeys] = useState(false);
 
   useEffect(() => {
     setInputUrl(endpoint);
   }, [endpoint]);
 
-  const handleSave = async () => {
-    setFeedback(null);
+  useEffect(() => {
+    setDraftKeys(apiKeys);
+  }, [apiKeys]);
+
+  const handleSaveEndpoint = async () => {
+    setOllamaFeedback(null);
     const trimmed = inputUrl.trim();
     if (!trimmed) {
       await clearEndpoint();
-      setFeedback({ type: 'success', text: 'Endpoint cleared.' });
+      setOllamaFeedback({ type: 'success', text: 'Endpoint cleared.' });
       return;
     }
 
     const result = await saveEndpoint(trimmed);
     if (result.ok) {
-      setFeedback({
+      setOllamaFeedback({
         type: 'success',
-        text: `Connected! Found ${result.models.length} model${result.models.length === 1 ? '' : 's'}.`,
+        text: `Connected! Found ${result.models.length} Ollama model${
+          result.models.length === 1 ? '' : 's'
+        }.`,
       });
     } else {
-      setFeedback({
+      setOllamaFeedback({
         type: 'error',
         text: result.error ?? 'Saved endpoint, but could not reach Ollama.',
       });
     }
   };
 
-  const handleClear = async () => {
+  const handleClearEndpoint = async () => {
     setInputUrl('');
-    setFeedback(null);
+    setOllamaFeedback(null);
     await clearEndpoint();
   };
 
+  const handleSaveApiKeys = async () => {
+    setIsSavingKeys(true);
+    setKeysFeedback(null);
+    try {
+      await saveApiKeys(draftKeys);
+      setKeysFeedback('Cloud API keys saved securely for all integrated apps.');
+    } finally {
+      setIsSavingKeys(false);
+    }
+  };
+
+  const handleClearProviderKey = async (providerId: CloudProviderId) => {
+    setDraftKeys((prev) => ({ ...prev, [providerId]: '' }));
+    await clearApiKey(providerId);
+  };
+
   const statusMeta = {
-    idle: { color: theme.textSecondary, label: 'Not configured' },
-    checking: { color: '#eab308', label: 'Connecting...' },
-    connected: { color: '#22c55e', label: 'Connected to Ollama' },
-    error: { color: '#ef4444', label: 'Connection failed' },
+    idle: { color: theme.textSecondary, label: 'Ollama not configured' },
+    checking: { color: '#eab308', label: 'Connecting to Ollama...' },
+    connected: { color: '#22c55e', label: 'Connected to Laptop Ollama' },
+    error: { color: '#ef4444', label: 'Ollama connection failed' },
   }[connectionStatus];
 
   const topPadding = Platform.OS === 'web' ? Spacing.six : safeAreaInsets.top + Spacing.three;
-  const bottomPadding = safeAreaInsets.bottom + BottomTabInset + Spacing.four;
+  const bottomPadding =
+    Platform.OS === 'web' ? Spacing.four : safeAreaInsets.bottom + BottomTabInset + Spacing.four;
 
   return (
     <ThemedView style={styles.screen}>
@@ -96,40 +133,29 @@ export default function SettingsScreen() {
           keyboardShouldPersistTaps="handled">
           <View style={styles.innerColumn}>
             <View style={styles.header}>
-              <ThemedText type="subtitle">Settings</ThemedText>
+              <ThemedText type="subtitle">LLM Gateway Settings</ThemedText>
               <ThemedText type="small" themeColor="textSecondary">
-                Connect your mobile app to Ollama running on your laptop via ngrok.
+                Configure your LLM providers once here. All integrated apps route their requests
+                through this middleware.
               </ThemedText>
             </View>
 
-            {/* Connection Status Card */}
+            {/* Laptop Ollama Section */}
             <ThemedView type="backgroundElement" style={styles.card}>
               <View style={styles.statusRow}>
                 <View style={[styles.statusDot, { backgroundColor: statusMeta.color }]} />
                 <ThemedText type="smallBold">{statusMeta.label}</ThemedText>
               </View>
-              {endpoint ? (
-                <ThemedText type="code" themeColor="textSecondary" numberOfLines={2}>
-                  {endpoint}
-                </ThemedText>
-              ) : (
-                <ThemedText type="small" themeColor="textSecondary">
-                  Enter your ngrok URL below to get started.
-                </ThemedText>
-              )}
+
+              <ThemedText type="small" themeColor="textSecondary">
+                Laptop Ollama Ngrok Endpoint URL
+              </ThemedText>
+
               {connectionError && (
                 <ThemedText type="small" style={styles.errorText}>
                   {connectionError}
                 </ThemedText>
               )}
-            </ThemedView>
-
-            {/* Endpoint Input Card */}
-            <ThemedView type="backgroundElement" style={styles.card}>
-              <ThemedText type="smallBold">Ngrok Endpoint URL</ThemedText>
-              <ThemedText type="small" themeColor="textSecondary">
-                Requests from the Home chat tab will be sent to this address.
-              </ThemedText>
 
               <View
                 style={[
@@ -149,7 +175,7 @@ export default function SettingsScreen() {
                   autoCorrect={false}
                   keyboardType="url"
                   returnKeyType="done"
-                  onSubmitEditing={handleSave}
+                  onSubmitEditing={handleSaveEndpoint}
                 />
                 {inputUrl.length > 0 && (
                   <Pressable onPress={() => setInputUrl('')} hitSlop={8}>
@@ -162,17 +188,19 @@ export default function SettingsScreen() {
                 )}
               </View>
 
-              {feedback && (
+              {ollamaFeedback && (
                 <ThemedText
                   type="small"
-                  style={feedback.type === 'success' ? styles.successText : styles.errorText}>
-                  {feedback.text}
+                  style={
+                    ollamaFeedback.type === 'success' ? styles.successText : styles.errorText
+                  }>
+                  {ollamaFeedback.text}
                 </ThemedText>
               )}
 
               <View style={styles.buttonRow}>
                 <Pressable
-                  onPress={handleSave}
+                  onPress={handleSaveEndpoint}
                   disabled={isLoadingModels}
                   style={({ pressed }) => [
                     styles.primaryButton,
@@ -183,14 +211,14 @@ export default function SettingsScreen() {
                     <ActivityIndicator size="small" color="#ffffff" />
                   ) : (
                     <ThemedText type="smallBold" style={styles.primaryButtonText}>
-                      Save &amp; Test Connection
+                      Save &amp; Test Ollama
                     </ThemedText>
                   )}
                 </Pressable>
 
                 {endpoint.length > 0 && (
                   <Pressable
-                    onPress={handleClear}
+                    onPress={handleClearEndpoint}
                     disabled={isLoadingModels}
                     style={({ pressed }) => [
                       styles.secondaryButton,
@@ -205,11 +233,110 @@ export default function SettingsScreen() {
               </View>
             </ThemedView>
 
-            {/* Available Models Card */}
+            {/* Cloud Providers API Keys Card */}
+            <ThemedView type="backgroundElement" style={styles.card}>
+              <ThemedText type="smallBold">Cloud LLM API Keys</ThemedText>
+              <ThemedText type="small" themeColor="textSecondary">
+                Stored securely on your device and shared across all integrated apps.
+              </ThemedText>
+
+              <View style={styles.providerList}>
+                {CLOUD_PROVIDERS.map((provider) => {
+                  const hasSavedKey = apiKeys[provider.id].trim().length > 0;
+                  const isRevealed = revealedKeys[provider.id];
+
+                  return (
+                    <View key={provider.id} style={styles.providerBlock}>
+                      <View style={styles.providerHeader}>
+                        <View style={styles.providerTitleRow}>
+                          <View
+                            style={[
+                              styles.providerDot,
+                              { backgroundColor: provider.accentColor },
+                            ]}
+                          />
+                          <ThemedText type="smallBold">
+                            {provider.name} ({provider.company})
+                          </ThemedText>
+                        </View>
+                        <View style={styles.providerActions}>
+                          <Pressable
+                            onPress={() =>
+                              setRevealedKeys((prev) => ({
+                                ...prev,
+                                [provider.id]: !prev[provider.id],
+                              }))
+                            }>
+                            <ThemedText type="linkPrimary">
+                              {isRevealed ? 'Hide' : 'Show'}
+                            </ThemedText>
+                          </Pressable>
+                          {hasSavedKey && (
+                            <Pressable onPress={() => handleClearProviderKey(provider.id)}>
+                              <ThemedText type="small" style={styles.errorText}>
+                                Remove
+                              </ThemedText>
+                            </Pressable>
+                          )}
+                        </View>
+                      </View>
+
+                      <View
+                        style={[
+                          styles.inputWrapper,
+                          {
+                            backgroundColor: theme.background,
+                            borderColor: theme.backgroundSelected,
+                          },
+                        ]}>
+                        <TextInput
+                          style={[styles.input, { color: theme.text }]}
+                          value={draftKeys[provider.id]}
+                          onChangeText={(text) =>
+                            setDraftKeys((prev) => ({ ...prev, [provider.id]: text }))
+                          }
+                          placeholder={provider.keyPlaceholder}
+                          placeholderTextColor={theme.textSecondary}
+                          secureTextEntry={!isRevealed}
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                        />
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+
+              {keysFeedback && (
+                <ThemedText type="small" style={styles.successText}>
+                  {keysFeedback}
+                </ThemedText>
+              )}
+
+              <Pressable
+                onPress={handleSaveApiKeys}
+                disabled={isSavingKeys}
+                style={({ pressed }) => [
+                  styles.primaryButton,
+                  pressed && styles.pressed,
+                  isSavingKeys && styles.disabled,
+                ]}>
+                {isSavingKeys ? (
+                  <ActivityIndicator size="small" color="#ffffff" />
+                ) : (
+                  <ThemedText type="smallBold" style={styles.primaryButtonText}>
+                    Save Cloud API Keys
+                  </ThemedText>
+                )}
+              </Pressable>
+            </ThemedView>
+
+            {/* Available Models across All Providers */}
             <ThemedView type="backgroundElement" style={styles.card}>
               <View style={styles.sectionHeader}>
                 <ThemedText type="smallBold">
-                  Available Models {models.length > 0 ? `(${models.length})` : ''}
+                  Active Default Model{' '}
+                  {availableModels.length > 0 ? `(${availableModels.length})` : ''}
                 </ThemedText>
                 {endpoint.length > 0 && (
                   <Pressable
@@ -217,32 +344,26 @@ export default function SettingsScreen() {
                     disabled={isLoadingModels}
                     style={({ pressed }) => [styles.refreshBtn, pressed && styles.pressed]}>
                     <ThemedText type="linkPrimary">
-                      {isLoadingModels ? 'Refreshing...' : 'Refresh'}
+                      {isLoadingModels ? 'Refreshing...' : 'Refresh Ollama'}
                     </ThemedText>
                   </Pressable>
                 )}
               </View>
 
-              {models.length === 0 ? (
+              {availableModels.length === 0 ? (
                 <ThemedText type="small" themeColor="textSecondary">
-                  {endpoint
-                    ? 'No models loaded yet. Tap Refresh or check that Ollama has models pulled (`ollama list`).'
-                    : 'Save an ngrok endpoint above to load models from your laptop.'}
+                  Configure an Ollama endpoint or save at least one cloud API key above to unlock
+                  models.
                 </ThemedText>
               ) : (
                 <View style={styles.modelList}>
-                  {models.map((item) => {
-                    const isSelected = item.name === selectedModel;
-                    const metaParts = [
-                      item.details?.parameter_size,
-                      item.details?.quantization_level,
-                      formatModelSize(item.size),
-                    ].filter(Boolean);
-
+                  {availableModels.map((item) => {
+                    const isSelected =
+                      item.provider === selectedProvider && item.model === selectedModel;
                     return (
                       <Pressable
-                        key={item.name}
-                        onPress={() => selectModel(item.name)}
+                        key={`${item.provider}:${item.model}`}
+                        onPress={() => selectProviderAndModel(item.provider, item.model)}
                         style={({ pressed }) => [
                           styles.modelItem,
                           {
@@ -254,12 +375,11 @@ export default function SettingsScreen() {
                           pressed && styles.pressed,
                         ]}>
                         <View style={styles.modelInfo}>
-                          <ThemedText type="smallBold">{item.name}</ThemedText>
-                          {metaParts.length > 0 && (
-                            <ThemedText type="code" themeColor="textSecondary">
-                              {metaParts.join(' · ')}
-                            </ThemedText>
-                          )}
+                          <ThemedText type="smallBold">{item.label}</ThemedText>
+                          <ThemedText type="code" themeColor="textSecondary">
+                            {item.providerLabel}
+                            {item.meta ? ` · ${item.meta}` : ''}
+                          </ThemedText>
                         </View>
                         {isSelected && (
                           <SymbolView
@@ -281,7 +401,7 @@ export default function SettingsScreen() {
 
             {/* Laptop Setup Tips */}
             <ThemedView type="backgroundElement" style={styles.card}>
-              <ThemedText type="smallBold">Laptop Setup Commands</ThemedText>
+              <ThemedText type="smallBold">Laptop Ollama Commands</ThemedText>
               <ThemedText type="small" themeColor="textSecondary">
                 Run Ollama and expose port 11434 with ngrok on your laptop:
               </ThemedText>
@@ -373,6 +493,33 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     minHeight: 44,
+  },
+  providerList: {
+    gap: Spacing.three,
+    marginVertical: Spacing.one,
+  },
+  providerBlock: {
+    gap: Spacing.one + 2,
+  },
+  providerHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  providerTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.two,
+  },
+  providerDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  providerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.three,
   },
   sectionHeader: {
     flexDirection: 'row',
