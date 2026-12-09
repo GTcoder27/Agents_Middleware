@@ -122,7 +122,7 @@ export const EXPENSE_TOOL_DEFINITIONS: LLMToolDefinition[] = [
     parameters: {
       type: 'object',
       properties: {
-        amount: { type: 'number', description: 'Expense amount (e.g. 12.50).' },
+        amount: { type: 'number', description: 'Expense amount in Indian Rupees (e.g. 250.00).' },
         description: { type: 'string', description: 'Short description of the expense.' },
         expense_date: { type: 'string', description: 'Date in YYYY-MM-DD format.' },
         category: {
@@ -243,5 +243,6 @@ expenses(
 Guidelines:
 1. Always infer dates relative to today's date: ${today}. Format all dates as YYYY-MM-DD.
 2. When adding an expense, infer a short category (Food, Transport, Groceries, Shopping, Utilities, Entertainment, General) if not specified.
-3. After tools return results, give a clear, concise answer to the user.`;
+3. All amounts are in Indian Rupees (₹ / INR). Always display currency values in ₹ (e.g., ₹250.00).
+4. After tools return results, give a clear, concise answer to the user.`;
 }

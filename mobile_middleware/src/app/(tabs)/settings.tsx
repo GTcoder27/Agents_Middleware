@@ -1,3 +1,4 @@
+import { Href, router } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
 import React, { useEffect, useState } from 'react';
 import {
@@ -7,6 +8,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   TextInput,
   View,
 } from 'react-native';
@@ -14,6 +16,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
+import { INTEGRATED_APPS } from '@/constants/apps';
 import { CLOUD_PROVIDERS, CloudProviderId } from '@/constants/providers';
 import { BottomTabInset, MaxContentWidth, Spacing } from '@/constants/theme';
 import { ApiKeysMap, useSettings } from '@/context/settings-context';
@@ -31,6 +34,10 @@ export default function SettingsScreen() {
     isLoadingModels,
     connectionStatus,
     connectionError,
+    holdInQueue,
+    setHoldInQueue,
+    queuesByApp,
+    totalQueuedCount,
     saveEndpoint,
     clearEndpoint,
     saveApiKeys,
@@ -139,6 +146,96 @@ export default function SettingsScreen() {
                 through this middleware.
               </ThemedText>
             </View>
+
+            {/* Message Queue Card */}
+            <ThemedView type="backgroundElement" style={styles.card}>
+              <Pressable
+                onPress={() => router.push('/message-queue' as Href)}
+                style={({ pressed }) => [styles.queueHeaderPress, pressed && styles.pressed]}>
+                <View style={styles.sectionHeader}>
+                  <View style={styles.statusRow}>
+                    <SymbolView
+                      name={{ ios: 'tray.full.fill', android: 'inbox', web: 'inbox' }}
+                      tintColor="#3c87f7"
+                      size={18}
+                    />
+                    <ThemedText type="smallBold">Message Queue</ThemedText>
+                  </View>
+                  <View style={styles.queueRightRow}>
+                    <View
+                      style={[
+                        styles.queueBadge,
+                        {
+                          backgroundColor:
+                            totalQueuedCount > 0 ? '#3c87f7' : theme.backgroundSelected,
+                        },
+                      ]}>
+                      <ThemedText
+                        type="code"
+                        style={{
+                          color: totalQueuedCount > 0 ? '#ffffff' : theme.textSecondary,
+                          fontSize: 11,
+                        }}>
+                        {totalQueuedCount} queued
+                      </ThemedText>
+                    </View>
+                    <SymbolView
+                      name={{
+                        ios: 'chevron.right',
+                        android: 'chevron_right',
+                        web: 'chevron_right',
+                      }}
+                      tintColor={theme.textSecondary}
+                      size={16}
+                    />
+                  </View>
+                </View>
+
+                <ThemedText type="small" themeColor="textSecondary">
+                  Process offline or held messages per integrated app.
+                </ThemedText>
+
+                <View style={styles.queueAppPills}>
+                  {INTEGRATED_APPS.map((app) => {
+                    const count = (queuesByApp[app.id] ?? []).length;
+                    return (
+                      <View
+                        key={app.id}
+                        style={[
+                          styles.queueAppPill,
+                          {
+                            backgroundColor: theme.background,
+                            borderColor: theme.backgroundSelected,
+                          },
+                        ]}>
+                        <View style={[styles.providerDot, { backgroundColor: app.iconBgColor }]} />
+                        <ThemedText type="code">
+                          {app.name}: {count}
+                        </ThemedText>
+                      </View>
+                    );
+                  })}
+                </View>
+              </Pressable>
+
+              <View
+                style={[
+                  styles.holdToggleRow,
+                  { borderTopColor: theme.backgroundSelected },
+                ]}>
+                <View style={styles.holdToggleText}>
+                  <ThemedText type="smallBold">Hold Messages in Queue</ThemedText>
+                  <ThemedText type="code" themeColor="textSecondary">
+                    Queue new messages even when an LLM is online
+                  </ThemedText>
+                </View>
+                <Switch
+                  value={holdInQueue}
+                  onValueChange={(val) => void setHoldInQueue(val)}
+                  trackColor={{ false: theme.backgroundSelected, true: '#3c87f7' }}
+                />
+              </View>
+            </ThemedView>
 
             {/* Laptop Ollama Section */}
             <ThemedView type="backgroundElement" style={styles.card}>
@@ -560,5 +657,44 @@ const styles = StyleSheet.create({
   },
   disabled: {
     opacity: 0.6,
+  },
+  queueRightRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.two,
+  },
+  queueBadge: {
+    paddingHorizontal: Spacing.two,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  queueAppPills: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: Spacing.two,
+  },
+  queueAppPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: Spacing.two + 2,
+    paddingVertical: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  queueHeaderPress: {
+    gap: Spacing.two,
+  },
+  holdToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.two,
+    paddingTop: Spacing.two,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  holdToggleText: {
+    flex: 1,
+    gap: 2,
   },
 });

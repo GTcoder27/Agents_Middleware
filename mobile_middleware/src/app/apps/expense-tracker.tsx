@@ -27,15 +27,18 @@ import {
   getTotalExpense,
 } from '@/services/expense-db';
 
+const APP_ID = 'expense-tracker';
+
 interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'error';
   text: string;
   modelLabel?: string;
+  queueId?: string;
 }
 
 const SUGGESTIONS = [
-  'Spent $12.50 on coffee and lunch today',
+  'Spent ₹250 on coffee and lunch today',
   'How much did I spend today?',
   'List all my expenses this week',
 ];
@@ -45,7 +48,20 @@ export default function ExpenseTrackerScreen() {
   const safeAreaInsets = useSafeAreaInsets();
   const listRef = useRef<FlatList<ChatMessage>>(null);
 
-  const { availableModels, selectedProvider, selectedModel, executeLLMRequest } = useSettings();
+  const {
+    availableModels,
+    selectedProvider,
+    selectedModel,
+    isLLMConnected,
+    holdInQueue,
+    shouldQueueMessages,
+    setHoldInQueue,
+    queuesByApp,
+    executeLLMRequest,
+    enqueueMessage,
+    processQueuedMessage,
+    consumeProcessedResults,
+  } = useSettings();
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -53,6 +69,8 @@ export default function ExpenseTrackerScreen() {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [dbError, setDbError] = useState<string | null>(null);
   const [todayTotal, setTodayTotal] = useState<number>(0);
+
+  const appQueue = queuesByApp[APP_ID] ?? [];
 
   const refreshTodayTotal = useCallback(async () => {
     setDbError(null);
@@ -68,27 +86,83 @@ export default function ExpenseTrackerScreen() {
 
   useFocusEffect(
     useCallback(() => {
-      refreshTodayTotal();
-    }, [refreshTodayTotal])
+      void refreshTodayTotal();
+      const processed = consumeProcessedResults(APP_ID);
+      if (appQueue.length === 0 && processed.length === 0) return;
+
+      setMessages((prev) => {
+        const next = [...prev];
+
+        for (const q of appQueue) {
+          const userId = `u-${q.id}`;
+          if (!next.some((m) => m.id === userId || m.queueId === q.id)) {
+            next.push({
+              id: userId,
+              role: 'user',
+              text: q.prompt,
+              queueId: q.id,
+            });
+          }
+        }
+
+        for (const res of processed) {
+          const userId = `u-${res.queueId}`;
+          const assistantId = `a-${res.queueId}`;
+          if (!next.some((m) => m.id === userId || m.queueId === res.queueId)) {
+            next.push({
+              id: userId,
+              role: 'user',
+              text: res.prompt,
+            });
+          }
+          if (!next.some((m) => m.id === assistantId)) {
+            next.push({
+              id: assistantId,
+              role: 'assistant',
+              text: res.content,
+              modelLabel: res.modelLabel,
+            });
+          }
+        }
+        return next;
+      });
+    }, [appQueue, consumeProcessedResults, refreshTodayTotal])
   );
 
   const activeModelObj = availableModels.find(
     (m) => m.provider === selectedProvider && m.model === selectedModel
   );
-  const hasProvider = availableModels.length > 0 && Boolean(selectedProvider && selectedModel);
 
   const handleSend = async (overrideText?: string) => {
     const text = (overrideText ?? input).trim();
     if (!text || sending) return;
 
-    if (!hasProvider) {
-      router.push('/settings');
+    const history = messages
+      .filter(
+        (m): m is ChatMessage & { role: 'user' | 'assistant' } =>
+          m.role !== 'error' && !m.queueId
+      )
+      .map((m) => ({ role: m.role, content: m.text }));
+
+    if (!overrideText) setInput('');
+
+    // Queue mode: either offline (!isLLMConnected) or user enabled Hold in Queue
+    if (shouldQueueMessages) {
+      const queued = await enqueueMessage(APP_ID, text, history);
+      const userMsg: ChatMessage = {
+        id: `u-${queued.id}`,
+        role: 'user',
+        text,
+        queueId: queued.id,
+      };
+      setMessages((prev) =>
+        prev.some((m) => m.id === userMsg.id || m.queueId === queued.id)
+          ? prev
+          : [...prev, userMsg]
+      );
+      setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 80);
       return;
     }
-
-    const history = messages
-      .filter((m): m is ChatMessage & { role: 'user' | 'assistant' } => m.role !== 'error')
-      .map((m) => ({ role: m.role, content: m.text }));
 
     const userMsg: ChatMessage = {
       id: `u-${Date.now()}`,
@@ -96,7 +170,6 @@ export default function ExpenseTrackerScreen() {
       text,
     };
     setMessages((prev) => [...prev, userMsg]);
-    if (!overrideText) setInput('');
     setSending(true);
 
     try {
@@ -131,6 +204,36 @@ export default function ExpenseTrackerScreen() {
     }
   };
 
+  const handleProcessNow = async (queueId: string) => {
+    const result = await processQueuedMessage(APP_ID, queueId, { recordResult: false });
+    if (result.ok && result.response) {
+      const modelLabel = activeModelObj
+        ? `${activeModelObj.providerLabel} · ${activeModelObj.label}`
+        : result.response.model;
+
+      const assistantId = `a-${queueId}`;
+      setMessages((prev) => {
+        const updated = prev.map((m) =>
+          m.queueId === queueId ? { ...m, queueId: undefined } : m
+        );
+        if (updated.some((m) => m.id === assistantId)) {
+          return updated;
+        }
+        return [
+          ...updated,
+          {
+            id: assistantId,
+            role: 'assistant',
+            text: result.response!.content,
+            modelLabel,
+          },
+        ];
+      });
+      await refreshTodayTotal();
+      setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 80);
+    }
+  };
+
   const topPadding = Platform.OS === 'web' ? Spacing.four : safeAreaInsets.top + Spacing.two;
   const bottomInset = Platform.OS === 'web' ? Spacing.three : safeAreaInsets.bottom + Spacing.two;
 
@@ -156,12 +259,35 @@ export default function ExpenseTrackerScreen() {
               <View>
                 <ThemedText type="smallBold">Expense Tracker</ThemedText>
                 <ThemedText type="code" themeColor="textSecondary">
-                  Today: ${todayTotal.toFixed(2)}
+                  Today: ₹{todayTotal.toFixed(2)}
                 </ThemedText>
               </View>
             </View>
 
             <View style={styles.headerActions}>
+              {isLLMConnected && (
+                <Pressable
+                  onPress={() => void setHoldInQueue(!holdInQueue)}
+                  style={({ pressed }) => [
+                    styles.holdBtn,
+                    {
+                      backgroundColor: holdInQueue ? '#eab30824' : theme.backgroundElement,
+                      borderColor: holdInQueue ? '#eab308' : theme.backgroundSelected,
+                    },
+                    pressed && styles.pressed,
+                  ]}>
+                  <ThemedText
+                    type="code"
+                    style={{
+                      color: holdInQueue ? '#eab308' : theme.textSecondary,
+                      fontSize: 11,
+                      fontWeight: '600',
+                    }}>
+                    {holdInQueue ? 'Held' : 'Hold'}
+                  </ThemedText>
+                </Pressable>
+              )}
+
               <Pressable
                 onPress={() => setPickerOpen(true)}
                 style={({ pressed }) => [
@@ -172,10 +298,16 @@ export default function ExpenseTrackerScreen() {
                   },
                   pressed && styles.pressed,
                 ]}>
+                <View
+                  style={[
+                    styles.statusDot,
+                    { backgroundColor: isLLMConnected ? '#22c55e' : '#eab308' },
+                  ]}
+                />
                 <ThemedText type="small" numberOfLines={1} style={styles.modelPillText}>
-                  {activeModelObj
+                  {isLLMConnected && activeModelObj
                     ? `${activeModelObj.providerLabel}: ${activeModelObj.label}`
-                    : 'Select LLM'}
+                    : 'Offline (Queue Mode)'}
                 </ThemedText>
                 <SymbolView
                   name={{ ios: 'chevron.down', android: 'keyboard_arrow_down', web: 'expand_more' }}
@@ -199,28 +331,29 @@ export default function ExpenseTrackerScreen() {
             </View>
           </View>
 
-          {/* Status / Setup Banner */}
+          {/* Status / Offline Banner */}
           {dbError ? (
             <ThemedView type="backgroundElement" style={styles.noticeCard}>
               <ThemedText type="small" style={styles.errorText}>
                 {dbError}
               </ThemedText>
             </ThemedView>
-          ) : !hasProvider ? (
-            <ThemedView type="backgroundElement" style={styles.noticeCard}>
-              <ThemedText type="smallBold">No LLM Provider Configured</ThemedText>
-              <ThemedText type="small" themeColor="textSecondary">
-                Configure Laptop Ollama or a cloud API key in Middleware Settings to start tracking
-                expenses with AI.
+          ) : shouldQueueMessages ? (
+            <Pressable
+              onPress={() =>
+                isLLMConnected ? void setHoldInQueue(false) : router.push('/settings')
+              }
+              style={({ pressed }) => [
+                styles.offlineBanner,
+                { backgroundColor: theme.backgroundElement },
+                pressed && styles.pressed,
+              ]}>
+              <ThemedText type="small" themeColor="textSecondary" style={styles.offlineBannerText}>
+                {isLLMConnected
+                  ? 'Queue Hold active: expense requests are held in SQLite queue. Tap here to resume auto-send.'
+                  : 'Offline mode: expense requests are saved to the Expense Tracker queue. Tap to connect an LLM in Settings.'}
               </ThemedText>
-              <Pressable
-                style={({ pressed }) => [styles.setupButton, pressed && styles.pressed]}
-                onPress={() => router.push('/settings')}>
-                <ThemedText type="smallBold" style={styles.setupButtonText}>
-                  Open Settings
-                </ThemedText>
-              </Pressable>
-            </ThemedView>
+            </Pressable>
           ) : null}
 
           {/* Chat Messages */}
@@ -239,20 +372,23 @@ export default function ExpenseTrackerScreen() {
                   Track expenses in natural language
                 </ThemedText>
                 <ThemedText type="small" themeColor="textSecondary" style={styles.emptySubtitle}>
-                  Stored locally in SQLite · LLM handled by Middleware
+                  {!shouldQueueMessages
+                    ? 'Stored locally in SQLite · LLM handled by Middleware'
+                    : isLLMConnected
+                      ? 'Queue Hold Mode · Expenses will be held in SQLite queue'
+                      : 'Offline Queue Mode · Expenses will be queued until an LLM connects'}
                 </ThemedText>
                 <View style={styles.suggestionsWrap}>
                   {SUGGESTIONS.map((s) => (
                     <Pressable
                       key={s}
-                      disabled={!hasProvider || sending}
+                      disabled={sending}
                       style={({ pressed }) => [
                         styles.suggestionChip,
                         {
                           backgroundColor: theme.backgroundElement,
                           borderColor: theme.backgroundSelected,
                         },
-                        !hasProvider && styles.disabled,
                         pressed && styles.pressed,
                       ]}
                       onPress={() => handleSend(s)}>
@@ -265,40 +401,77 @@ export default function ExpenseTrackerScreen() {
             renderItem={({ item }) => {
               const isUser = item.role === 'user';
               const isError = item.role === 'error';
+              const queuedItem = item.queueId
+                ? appQueue.find((q) => q.id === item.queueId)
+                : undefined;
+              const isProcessingThis = queuedItem?.status === 'processing';
+
               return (
                 <View
                   style={[
                     styles.messageRow,
                     isUser ? styles.messageRowUser : styles.messageRowBot,
                   ]}>
-                  <View
-                    style={[
-                      styles.bubble,
-                      isUser
-                        ? styles.userBubble
-                        : [
-                            styles.botBubble,
-                            {
-                              backgroundColor: isError ? '#ef444418' : theme.backgroundElement,
-                              borderColor: isError ? '#ef4444' : 'transparent',
-                              borderWidth: isError ? 1 : 0,
-                            },
-                          ],
-                    ]}>
-                    <ThemedText
-                      selectable
+                  <View style={[styles.messageColumn, isUser ? styles.alignEnd : styles.alignStart]}>
+                    <View
                       style={[
-                        styles.bubbleText,
-                        isUser && styles.userBubbleText,
-                        isError && styles.errorText,
+                        styles.bubble,
+                        isUser
+                          ? styles.userBubble
+                          : [
+                              styles.botBubble,
+                              {
+                                backgroundColor: isError ? '#ef444418' : theme.backgroundElement,
+                                borderColor: isError ? '#ef4444' : 'transparent',
+                                borderWidth: isError ? 1 : 0,
+                              },
+                            ],
                       ]}>
-                      {item.text}
-                    </ThemedText>
-                    {item.modelLabel ? (
-                      <ThemedText type="code" themeColor="textSecondary" style={styles.modelTag}>
-                        {item.modelLabel}
+                      <ThemedText
+                        selectable
+                        style={[
+                          styles.bubbleText,
+                          isUser && styles.userBubbleText,
+                          isError && styles.errorText,
+                        ]}>
+                        {item.text}
                       </ThemedText>
-                    ) : null}
+                      {Boolean(item.modelLabel) && (
+                        <ThemedText type="code" themeColor="textSecondary" style={styles.modelTag}>
+                          {item.modelLabel}
+                        </ThemedText>
+                      )}
+                    </View>
+
+                    {queuedItem && (
+                      <View style={styles.queueActionRow}>
+                        <ThemedText type="code" style={styles.queuedBadgeText}>
+                          {isProcessingThis ? 'Processing...' : 'Queued (Offline)'}
+                        </ThemedText>
+                        <Pressable
+                          onPress={() => handleProcessNow(queuedItem.id)}
+                          disabled={isProcessingThis}
+                          style={({ pressed }) => [
+                            styles.processNowBtn,
+                            isProcessingThis && styles.disabled,
+                            pressed && styles.pressed,
+                          ]}>
+                          {isProcessingThis ? (
+                            <ActivityIndicator size="small" color="#ffffff" />
+                          ) : (
+                            <ThemedText type="code" style={styles.processNowText}>
+                              Process Now
+                            </ThemedText>
+                          )}
+                        </Pressable>
+                      </View>
+                    )}
+
+                    {Boolean(queuedItem?.error) && (
+                      <ThemedText type="code" style={[styles.errorText, styles.queueErrorText]}>
+                        {queuedItem?.error}
+                      </ThemedText>
+                    )}
                   </View>
                 </View>
               );
@@ -336,21 +509,20 @@ export default function ExpenseTrackerScreen() {
               value={input}
               onChangeText={setInput}
               placeholder={
-                hasProvider
-                  ? 'e.g. Spent $18 on dinner or How much this week?'
-                  : 'Configure an LLM in Settings first...'
+                shouldQueueMessages
+                  ? 'Queue mode: expense request will be held in queue...'
+                  : 'e.g. Spent ₹350 on dinner or How much this week?'
               }
               placeholderTextColor={theme.textSecondary}
               style={[styles.textInput, { color: theme.text }]}
               multiline
-              editable={hasProvider}
             />
             <Pressable
               onPress={() => handleSend()}
-              disabled={!input.trim() || !hasProvider || sending}
+              disabled={!input.trim() || sending}
               style={({ pressed }) => [
                 styles.sendButton,
-                (!input.trim() || !hasProvider || sending) && styles.disabled,
+                (!input.trim() || sending) && styles.disabled,
                 pressed && styles.pressed,
               ]}>
               <SymbolView
@@ -410,18 +582,29 @@ const styles = StyleSheet.create({
   modelPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: Spacing.one,
+    gap: Spacing.one + 2,
     paddingHorizontal: Spacing.two + 4,
     paddingVertical: Spacing.one + 2,
     borderRadius: 999,
     borderWidth: 1,
     maxWidth: 200,
   },
+  statusDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
   modelPillText: {
     flexShrink: 1,
   },
   iconBtn: {
     padding: Spacing.one,
+  },
+  holdBtn: {
+    paddingHorizontal: Spacing.two + 2,
+    paddingVertical: Spacing.one + 1,
+    borderRadius: 999,
+    borderWidth: 1,
   },
   noticeCard: {
     marginTop: Spacing.three,
@@ -430,14 +613,14 @@ const styles = StyleSheet.create({
     gap: Spacing.two,
     alignItems: 'flex-start',
   },
-  setupButton: {
-    backgroundColor: '#10A37F',
-    paddingVertical: Spacing.two,
+  offlineBanner: {
+    marginTop: Spacing.two,
     paddingHorizontal: Spacing.three,
+    paddingVertical: Spacing.two,
     borderRadius: Spacing.two,
   },
-  setupButtonText: {
-    color: '#ffffff',
+  offlineBannerText: {
+    textAlign: 'center',
   },
   chatList: {
     flex: 1,
@@ -482,8 +665,17 @@ const styles = StyleSheet.create({
   messageRowBot: {
     justifyContent: 'flex-start',
   },
-  bubble: {
+  messageColumn: {
     maxWidth: '84%',
+    gap: 4,
+  },
+  alignEnd: {
+    alignItems: 'flex-end',
+  },
+  alignStart: {
+    alignItems: 'flex-start',
+  },
+  bubble: {
     paddingVertical: Spacing.two + 2,
     paddingHorizontal: Spacing.three,
     borderRadius: Spacing.three,
@@ -513,6 +705,30 @@ const styles = StyleSheet.create({
   modelTag: {
     marginTop: Spacing.one,
     fontSize: 11,
+  },
+  queueActionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.two,
+  },
+  queuedBadgeText: {
+    color: '#eab308',
+    fontSize: 11,
+  },
+  processNowBtn: {
+    backgroundColor: '#10A37F',
+    paddingHorizontal: Spacing.two + 2,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  processNowText: {
+    color: '#ffffff',
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  queueErrorText: {
+    fontSize: 11,
+    textAlign: 'right',
   },
   inputBar: {
     flexDirection: 'row',

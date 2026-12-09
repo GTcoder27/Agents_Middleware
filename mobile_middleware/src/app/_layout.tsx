@@ -15,6 +15,7 @@ export default function RootLayout() {
         <AnimatedSplashOverlay />
         <Stack screenOptions={{ headerShown: false }}>
           <Stack.Screen name="(tabs)" />
+          <Stack.Screen name="message-queue" />
           <Stack.Screen name="apps/sastagpt" />
           <Stack.Screen name="apps/expense-tracker" />
         </Stack>

@@ -36,7 +36,7 @@ export const INTEGRATED_APPS: IntegratedApp[] = [
     subtitle: 'AI Expense Tracker',
     route: '/apps/expense-tracker',
     iconName: {
-      ios: 'dollarsign.circle.fill',
+      ios: 'indianrupeesign.circle.fill',
       android: 'account_balance_wallet',
       web: 'account_balance_wallet',
     },
